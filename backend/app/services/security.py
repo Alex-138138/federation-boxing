@@ -23,8 +23,10 @@ def get_current_user(
         raise HTTPException(401, "Authentication required")
     payload = decode_token(credentials.credentials)
     uid = payload.get("sub")
+    if not isinstance(uid, str) or not uid:
+        raise HTTPException(401, "Invalid token")
     user = db.get(User, uid) if uid else None
-    if not user:
+    if not user or user.status != "active":
         raise HTTPException(401, "Invalid token")
     roles = set(db.scalars(select(UserRole.role).where(UserRole.user_id == uid)))
     return CurrentUser(user.id, user.phone, roles)
