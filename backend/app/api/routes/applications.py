@@ -1,7 +1,7 @@
 from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -23,6 +23,7 @@ router = APIRouter(prefix="/applications", tags=["applications"])
 
 
 class ChildIn(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
     join_code: str = Field(min_length=1, max_length=64)
     child_first_name: str = Field(min_length=1, max_length=100)
     child_last_name: str = Field(min_length=1, max_length=100)
@@ -51,7 +52,11 @@ class ChildIn(BaseModel):
 
     @model_validator(mode="after")
     def validate_second_parent(self):
-        if not self.single_parent_or_guardian:
+        if self.single_parent_or_guardian:
+            for key in type(self).model_fields:
+                if key.startswith("second_parent_"):
+                    setattr(self, key, None)
+        else:
             if not (self.second_parent_first_name or "").strip():
                 raise ValueError("Second parent first name is required")
             if not (self.second_parent_last_name or "").strip():
@@ -60,9 +65,11 @@ class ChildIn(BaseModel):
 
 
 class RejectIn(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
     reason: str = Field(min_length=1, max_length=500)
 
 class AdultIn(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
     join_code: str = Field(min_length=1,max_length=64)
     first_name: str = Field(min_length=1,max_length=100)
     last_name: str = Field(min_length=1,max_length=100)
@@ -100,11 +107,16 @@ def submit_child(
     )
     if not invite:
         raise HTTPException(404, "Join code not found")
-    existing = db.scalar(select(Application).where(Application.applicant_user_id==c.id,Application.group_id==invite.group_id,Application.status=="submitted"))
-    if existing:
-        return {"id":existing.id,"status":existing.status,"duplicate":True}
+    pending = db.scalars(select(Application).where(Application.applicant_user_id==c.id,Application.group_id==invite.group_id,Application.status=="submitted")).all()
+    for existing in pending:
+        data = existing.snapshot or {}
+        if data.get("application_type") == "adult":
+            continue
+        if all(str(data.get(key) or "").strip().casefold() == str(getattr(x,key) or "").strip().casefold() for key in ("child_first_name","child_last_name","child_middle_name","child_birth_date")):
+            return {"id":existing.id,"status":existing.status,"duplicate":True}
 
     snapshot = x.model_dump(mode="json")
+    snapshot["application_type"] = "child"
     application = Application(
         applicant_user_id=c.id,
         hall_id=invite.hall_id,
@@ -133,8 +145,10 @@ def submit_adult(x: AdultIn,c: CurrentUser=Depends(get_current_user),db: Session
     if age_on(x.birth_date)<18: raise HTTPException(400,"Adult flow is only for users 18+")
     invite=db.scalar(select(JoinCode).where(JoinCode.code==x.join_code.strip(),JoinCode.active.is_(True)))
     if not invite: raise HTTPException(404,"Join code not found")
-    existing=db.scalar(select(Application).where(Application.applicant_user_id==c.id,Application.group_id==invite.group_id,Application.status=="submitted"))
-    if existing: return {"id":existing.id,"status":existing.status,"duplicate":True}
+    pending=db.scalars(select(Application).where(Application.applicant_user_id==c.id,Application.group_id==invite.group_id,Application.status=="submitted")).all()
+    for existing in pending:
+        if (existing.snapshot or {}).get("application_type")=="adult":
+            return {"id":existing.id,"status":existing.status,"duplicate":True}
     snapshot=x.model_dump(mode="json");snapshot["application_type"]="adult"
     app=Application(applicant_user_id=c.id,hall_id=invite.hall_id,trainer_user_id=invite.trainer_user_id,group_id=invite.group_id,snapshot=snapshot)
     db.add(app);db.flush();db.add(AuditLog(actor_user_id=c.id,action="application.submit",entity_type="application",entity_id=app.id,metadata_json={"application_type":"adult"}));db.commit();return {"id":app.id,"status":app.status}
@@ -172,7 +186,7 @@ def approve(
     c: CurrentUser = Depends(require_roles("trainer", "admin")),
     db: Session = Depends(get_db),
 ):
-    application = db.get(Application, application_id)
+    application = db.scalar(select(Application).where(Application.id == application_id).with_for_update())
     if not application:
         raise HTTPException(404, "Application not found")
     if "admin" not in c.roles and application.trainer_user_id != c.id:
@@ -299,7 +313,7 @@ def reject(
     c: CurrentUser = Depends(require_roles("trainer", "admin")),
     db: Session = Depends(get_db),
 ):
-    application = db.get(Application, application_id)
+    application = db.scalar(select(Application).where(Application.id == application_id).with_for_update())
     if not application:
         raise HTTPException(404, "Application not found")
     if "admin" not in c.roles and application.trainer_user_id != c.id:
@@ -327,5 +341,18 @@ def reject(
             metadata_json={"reason": reason},
         )
     )
+    db.commit()
+    return {"id": application.id, "status": application.status}
+
+
+@router.post("/{application_id}/cancel")
+def cancel_application(application_id: str, c: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
+    application = db.scalar(select(Application).where(Application.id == application_id, Application.applicant_user_id == c.id).with_for_update())
+    if not application:
+        raise HTTPException(404, "Application not found")
+    if application.status != "submitted":
+        raise HTTPException(409, "Application already processed")
+    application.status = "cancelled"
+    db.add(AuditLog(actor_user_id=c.id, action="application.cancel", entity_type="application", entity_id=application.id))
     db.commit()
     return {"id": application.id, "status": application.status}
