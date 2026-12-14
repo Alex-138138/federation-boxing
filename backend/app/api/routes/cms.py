@@ -1,3 +1,5 @@
+import re
+import json
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -14,7 +16,7 @@ router = APIRouter(tags=["cms"])
 
 class PageSave(BaseModel):
     title: str = Field(min_length=1, max_length=255)
-    blocks: list[dict] = Field(default_factory=list)
+    blocks: list[dict] = Field(default_factory=list, max_length=200)
 
 
 @router.get("/public/pages/{page_key}")
@@ -75,10 +77,12 @@ def save(
     db: Session = Depends(get_db),
 ):
     normalized_key = page_key.strip()
-    if not normalized_key:
+    if not re.fullmatch(r"[a-z0-9_-]{1,120}", normalized_key):
         raise HTTPException(400, "page_key is required")
 
-    page = db.scalar(select(Page).where(Page.page_key == normalized_key))
+    if not x.title.strip() or len(json.dumps(x.blocks, ensure_ascii=False).encode("utf-8")) > 2_000_000:
+        raise HTTPException(400, "Invalid title or oversized page")
+    page = db.scalar(select(Page).where(Page.page_key == normalized_key).with_for_update())
     if not page:
         page = Page(page_key=normalized_key, title=x.title.strip())
         db.add(page)
@@ -129,6 +133,7 @@ def publish(
     if not page or not version or version.page_id != page.id:
         raise HTTPException(404, "Version not found")
 
+    page.title = version.snapshot.get("title", page.title)
     page.published_version_id = version.id
     version.published_at = datetime.now(timezone.utc)
     db.add(
@@ -142,3 +147,13 @@ def publish(
     )
     db.commit()
     return {"ok": True, "published_version_id": version.id}
+
+
+@router.post("/cms/pages/{page_key}/restore/{version_id}")
+def restore(page_key: str, version_id: str, c: CurrentUser = Depends(require_roles("admin")), db: Session = Depends(get_db)):
+    page = db.scalar(select(Page).where(Page.page_key == page_key).with_for_update())
+    version = db.get(PageVersion, version_id)
+    if not page or not version or version.page_id != page.id:
+        raise HTTPException(404, "Version not found")
+    result = save(page_key, PageSave(title=version.snapshot["title"], blocks=version.snapshot.get("blocks", [])), c, db)
+    return result
