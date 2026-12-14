@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 
 from app.db.session import get_db
 from app.models import AuditLog, Page, PageVersion
@@ -17,6 +18,29 @@ router = APIRouter(tags=["cms"])
 class PageSave(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     blocks: list[dict] = Field(default_factory=list, max_length=200)
+
+
+def validate_blocks(blocks):
+    for index, block in enumerate(blocks, 1):
+        def invalid(reason):
+            raise HTTPException(422, f"Block {index}: {reason}")
+        if not isinstance(block.get("type"), str) or not re.fullmatch(r"[a-z0-9_-]{1,60}", block["type"]):
+            invalid("invalid type")
+        if "visible" in block and not isinstance(block["visible"], bool):
+            invalid("visible must be boolean")
+        for key in ("content", "style"):
+            if key in block and not isinstance(block[key], dict):
+                invalid(f"{key} must be an object")
+        content = block.get("content", {})
+        for key in ("title", "text", "caption", "alt", "image", "url", "button_url", "button_text", "label"):
+            if key in content and not isinstance(content[key], str):
+                invalid(f"{key} must be text")
+        images = content.get("images", [])
+        if not isinstance(images, list) or len(images) > 40:
+            invalid("gallery must contain at most 40 images")
+        for image in images:
+            if not isinstance(image, str) and not (isinstance(image, dict) and isinstance(image.get("url"), str) and isinstance(image.get("alt", ""), str)):
+                invalid("invalid gallery image")
 
 
 @router.get("/public/pages/{page_key}")
@@ -82,11 +106,16 @@ def save(
 
     if not x.title.strip() or len(json.dumps(x.blocks, ensure_ascii=False).encode("utf-8")) > 2_000_000:
         raise HTTPException(400, "Invalid title or oversized page")
+    validate_blocks(x.blocks)
     page = db.scalar(select(Page).where(Page.page_key == normalized_key).with_for_update())
     if not page:
         page = Page(page_key=normalized_key, title=x.title.strip())
         db.add(page)
-        db.flush()
+        try:
+            db.flush()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(409, "Page created concurrently; reload and retry")
 
     page.title = x.title.strip()
     max_v = (
@@ -128,11 +157,14 @@ def publish(
     c: CurrentUser = Depends(require_roles("admin")),
     db: Session = Depends(get_db),
 ):
-    page = db.scalar(select(Page).where(Page.page_key == page_key))
+    page = db.scalar(select(Page).where(Page.page_key == page_key).with_for_update())
     version = db.get(PageVersion, version_id)
     if not page or not version or version.page_id != page.id:
         raise HTTPException(404, "Version not found")
 
+    validate_blocks(version.snapshot.get("blocks", []))
+    if page.published_version_id == version.id:
+        return {"ok": True, "published_version_id": version.id}
     page.title = version.snapshot.get("title", page.title)
     page.published_version_id = version.id
     version.published_at = datetime.now(timezone.utc)
