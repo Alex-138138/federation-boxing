@@ -19,6 +19,7 @@ from app.models import (
     User,
     UserRole,
     Group,
+    Hall,
 )
 from app.services.domain import age_on
 from app.services.security import CurrentUser, get_current_user, require_roles
@@ -92,6 +93,28 @@ def _clean(value: str | None) -> str | None:
     return value or None
 
 
+def _resolve_invite(db: Session, code: str) -> JoinCode:
+    invite = db.scalar(select(JoinCode).where(JoinCode.code == code.strip(), JoinCode.active.is_(True)))
+    if not invite or not invite.group_id:
+        raise HTTPException(404, "Join code not found")
+    group = db.get(Group, invite.group_id)
+    hall = db.get(Hall, invite.hall_id)
+    trainer = db.get(User, invite.trainer_user_id)
+    if not group or not hall or not trainer or trainer.status != "active":
+        raise HTTPException(409, "Invitation is no longer available")
+    if group.hall_id != invite.hall_id or group.trainer_user_id != invite.trainer_user_id:
+        raise HTTPException(409, "Invitation is no longer available")
+    if not db.scalar(select(UserRole).where(UserRole.user_id == trainer.id, UserRole.role == "trainer")):
+        raise HTTPException(409, "Invitation is no longer available")
+    return invite
+
+
+def _lock_applicant(db: Session, user_id: str):
+    user = db.scalar(select(User).where(User.id == user_id).with_for_update())
+    if not user or user.status != "active":
+        raise HTTPException(403, "Inactive account")
+
+
 @router.post("/child")
 def submit_child(
     x: ChildIn,
@@ -103,14 +126,8 @@ def submit_child(
     if age_on(x.child_birth_date) >= 18:
         raise HTTPException(400, "Child flow is only for users under 18")
 
-    invite = db.scalar(
-        select(JoinCode).where(
-            JoinCode.code == x.join_code.strip(),
-            JoinCode.active.is_(True),
-        )
-    )
-    if not invite:
-        raise HTTPException(404, "Join code not found")
+    _lock_applicant(db, c.id)
+    invite = _resolve_invite(db, x.join_code)
     pending = db.scalars(select(Application).where(Application.applicant_user_id==c.id,Application.group_id==invite.group_id,Application.status=="submitted")).all()
     for existing in pending:
         data = existing.snapshot or {}
@@ -119,7 +136,7 @@ def submit_child(
         if all(str(data.get(key) or "").strip().casefold() == str(getattr(x,key) or "").strip().casefold() for key in ("child_first_name","child_last_name","child_middle_name","child_birth_date")):
             return {"id":existing.id,"status":existing.status,"duplicate":True}
 
-    snapshot = x.model_dump(mode="json")
+    snapshot = x.model_dump(mode="json", exclude={"join_code"})
     snapshot["application_type"] = "child"
     application = Application(
         applicant_user_id=c.id,
@@ -147,13 +164,13 @@ def submit_child(
 def submit_adult(x: AdultIn,c: CurrentUser=Depends(get_current_user),db: Session=Depends(get_db)):
     if x.birth_date>datetime.now(ZoneInfo("Asia/Irkutsk")).date(): raise HTTPException(400,"Birth date cannot be in the future")
     if age_on(x.birth_date)<18: raise HTTPException(400,"Adult flow is only for users 18+")
-    invite=db.scalar(select(JoinCode).where(JoinCode.code==x.join_code.strip(),JoinCode.active.is_(True)))
-    if not invite: raise HTTPException(404,"Join code not found")
+    _lock_applicant(db, c.id)
+    invite = _resolve_invite(db, x.join_code)
     pending=db.scalars(select(Application).where(Application.applicant_user_id==c.id,Application.group_id==invite.group_id,Application.status=="submitted")).all()
     for existing in pending:
         if (existing.snapshot or {}).get("application_type")=="adult":
             return {"id":existing.id,"status":existing.status,"duplicate":True}
-    snapshot=x.model_dump(mode="json");snapshot["application_type"]="adult"
+    snapshot=x.model_dump(mode="json", exclude={"join_code"});snapshot["application_type"]="adult"
     app=Application(applicant_user_id=c.id,hall_id=invite.hall_id,trainer_user_id=invite.trainer_user_id,group_id=invite.group_id,snapshot=snapshot)
     db.add(app);db.flush();db.add(AuditLog(actor_user_id=c.id,action="application.submit",entity_type="application",entity_id=app.id,metadata_json={"application_type":"adult"}));db.commit();return {"id":app.id,"status":app.status}
 
@@ -233,6 +250,14 @@ def approve(
     if child_birth_date > datetime.now(ZoneInfo("Asia/Irkutsk")).date() or age_on(child_birth_date) >= 18:
         raise HTTPException(400, "Child flow is only for users under 18")
 
+    guardian = db.scalar(select(Person).where(Person.user_id == applicant.id))
+    if guardian:
+        existing_children = db.scalars(select(Person).join(Athlete, Athlete.person_id == Person.id).join(FamilyLink, FamilyLink.athlete_id == Athlete.id).where(FamilyLink.parent_person_id == guardian.id, Person.birth_date == child_birth_date)).all()
+        def norm(value):
+            return (value or "").strip().casefold()
+        for child in existing_children:
+            if all(norm(getattr(child, key)) == norm(snapshot.get("child_" + key)) for key in ("first_name", "last_name", "middle_name")):
+                raise HTTPException(409, "Child already registered; use existing profile or request transfer")
     person = Person(
         first_name=snapshot["child_first_name"].strip(),
         last_name=snapshot["child_last_name"].strip(),
