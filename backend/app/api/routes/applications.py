@@ -1,4 +1,5 @@
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -15,6 +16,9 @@ from app.models import (
     JoinCode,
     Notification,
     Person,
+    User,
+    UserRole,
+    Group,
 )
 from app.services.domain import age_on
 from app.services.security import CurrentUser, get_current_user, require_roles
@@ -23,7 +27,7 @@ router = APIRouter(prefix="/applications", tags=["applications"])
 
 
 class ChildIn(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(str_strip_whitespace=True, extra='forbid')
     join_code: str = Field(min_length=1, max_length=64)
     child_first_name: str = Field(min_length=1, max_length=100)
     child_last_name: str = Field(min_length=1, max_length=100)
@@ -65,11 +69,11 @@ class ChildIn(BaseModel):
 
 
 class RejectIn(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(str_strip_whitespace=True, extra='forbid')
     reason: str = Field(min_length=1, max_length=500)
 
 class AdultIn(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(str_strip_whitespace=True, extra='forbid')
     join_code: str = Field(min_length=1,max_length=64)
     first_name: str = Field(min_length=1,max_length=100)
     last_name: str = Field(min_length=1,max_length=100)
@@ -94,7 +98,7 @@ def submit_child(
     c: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if x.child_birth_date > date.today():
+    if x.child_birth_date > datetime.now(ZoneInfo("Asia/Irkutsk")).date():
         raise HTTPException(400, "Birth date cannot be in the future")
     if age_on(x.child_birth_date) >= 18:
         raise HTTPException(400, "Child flow is only for users under 18")
@@ -141,7 +145,7 @@ def submit_child(
 
 @router.post("/adult")
 def submit_adult(x: AdultIn,c: CurrentUser=Depends(get_current_user),db: Session=Depends(get_db)):
-    if x.birth_date>date.today(): raise HTTPException(400,"Birth date cannot be in the future")
+    if x.birth_date>datetime.now(ZoneInfo("Asia/Irkutsk")).date(): raise HTTPException(400,"Birth date cannot be in the future")
     if age_on(x.birth_date)<18: raise HTTPException(400,"Adult flow is only for users 18+")
     invite=db.scalar(select(JoinCode).where(JoinCode.code==x.join_code.strip(),JoinCode.active.is_(True)))
     if not invite: raise HTTPException(404,"Join code not found")
@@ -194,15 +198,31 @@ def approve(
     if application.status != "submitted":
         raise HTTPException(400, "Application already processed")
 
+    applicant = db.scalar(select(User).where(User.id == application.applicant_user_id).with_for_update())
+    if not applicant or applicant.status != "active":
+        raise HTTPException(409, "Applicant account is inactive")
+    group = db.get(Group, application.group_id) if application.group_id else None
+    if not group or group.hall_id != application.hall_id or group.trainer_user_id != application.trainer_user_id:
+        raise HTTPException(409, "Application group has changed")
     snapshot = application.snapshot or {}
     if snapshot.get("application_type")=="adult":
         birth=date.fromisoformat(snapshot["birth_date"])
         if age_on(birth)<18: raise HTTPException(400,"Adult flow is only for users 18+")
         person=db.scalar(select(Person).where(Person.user_id==application.applicant_user_id))
+        if person and person.birth_date and person.birth_date != birth:
+            raise HTTPException(409, "Existing profile birth date differs")
+        if person and not person.birth_date:
+            person.birth_date = birth
         if not person:
             person=Person(user_id=application.applicant_user_id,first_name=snapshot["first_name"].strip(),last_name=snapshot["last_name"].strip(),middle_name=_clean(snapshot.get("middle_name")),birth_date=birth,gender=_clean(snapshot.get("gender")),phone=_clean(snapshot.get("phone")),address=_clean(snapshot.get("address")));db.add(person);db.flush()
         athlete=db.scalar(select(Athlete).where(Athlete.person_id==person.id))
         if not athlete: athlete=Athlete(person_id=person.id,rating_points=100);db.add(athlete);db.flush()
+        if athlete.status != "active":
+            raise HTTPException(409, "Athlete profile is inactive")
+        if db.scalar(select(GroupMembership).where(GroupMembership.athlete_id == athlete.id, GroupMembership.status == "active", GroupMembership.group_id != application.group_id)):
+            raise HTTPException(409, "Existing group requires a transfer")
+        if not db.scalar(select(UserRole).where(UserRole.user_id == applicant.id, UserRole.role == "athlete")):
+            db.add(UserRole(user_id=applicant.id, role="athlete"))
         if application.group_id and not db.scalar(select(GroupMembership).where(GroupMembership.group_id==application.group_id,GroupMembership.athlete_id==athlete.id,GroupMembership.status=="active")): db.add(GroupMembership(group_id=application.group_id,athlete_id=athlete.id,status="active"))
         application.status="approved";application.athlete_id=athlete.id;db.add(Notification(user_id=application.applicant_user_id,type="application_approved",title="Заявление одобрено",body="Вы добавлены в группу."));db.add(AuditLog(actor_user_id=c.id,action="application.approve",entity_type="application",entity_id=application.id,metadata_json={"athlete_id":athlete.id,"application_type":"adult"}));db.commit();return {"id":application.id,"status":application.status,"athlete_id":athlete.id}
     required = ("child_first_name", "child_last_name", "child_birth_date", "parent_first_name", "parent_last_name")
@@ -210,7 +230,7 @@ def approve(
         raise HTTPException(400, "Application snapshot is incomplete")
 
     child_birth_date = date.fromisoformat(snapshot["child_birth_date"])
-    if age_on(child_birth_date) >= 18:
+    if child_birth_date > datetime.now(ZoneInfo("Asia/Irkutsk")).date() or age_on(child_birth_date) >= 18:
         raise HTTPException(400, "Child flow is only for users under 18")
 
     person = Person(
@@ -242,11 +262,10 @@ def approve(
         db.add(parent)
         db.flush()
     else:
-        parent.first_name = snapshot["parent_first_name"].strip()
-        parent.last_name = snapshot["parent_last_name"].strip()
-        parent.middle_name = _clean(snapshot.get("parent_middle_name"))
-        parent.phone = _clean(snapshot.get("parent_phone")) or parent.phone
-        parent.address = _clean(snapshot.get("parent_address")) or parent.address
+        if parent.first_name.casefold() != snapshot["parent_first_name"].strip().casefold() or parent.last_name.casefold() != snapshot["parent_last_name"].strip().casefold():
+            raise HTTPException(409, "Parent identity differs from existing profile")
+    if not db.scalar(select(UserRole).where(UserRole.user_id == applicant.id, UserRole.role == "parent")):
+        db.add(UserRole(user_id=applicant.id, role="parent"))
 
     db.add(
         FamilyLink(
@@ -281,7 +300,7 @@ def approve(
         )
 
     if application.group_id:
-        db.add(GroupMembership(group_id=application.group_id, athlete_id=athlete.id))
+        db.add(GroupMembership(group_id=application.group_id, athlete_id=athlete.id, status="active"))
 
     application.status = "approved"
     application.athlete_id = athlete.id
