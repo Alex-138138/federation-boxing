@@ -1,4 +1,5 @@
-from datetime import date
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -20,6 +21,13 @@ from app.services.security import CurrentUser, get_current_user
 router = APIRouter(prefix="/profile", tags=["profile"])
 
 
+def _age(person: Person):
+    if not person.birth_date:
+        return None
+    today = datetime.now(ZoneInfo("Asia/Irkutsk")).date()
+    return today.year - person.birth_date.year - ((today.month, today.day) < (person.birth_date.month, person.birth_date.day))
+
+
 def _active_membership(db: Session, athlete_id: str) -> GroupMembership | None:
     return db.scalar(
         select(GroupMembership).where(
@@ -34,7 +42,7 @@ def _trainer_info(db: Session, group: Group | None) -> dict | None:
         return None
     trainer = db.scalar(select(Person).where(Person.user_id == group.trainer_user_id))
     if not trainer:
-        return {"user_id": group.trainer_user_id, "name": None, "phone": None}
+        return {"name": None, "phone": None}
     name = " ".join(
         part for part in (trainer.last_name, trainer.first_name, trainer.middle_name) if part
     )
@@ -59,7 +67,8 @@ def _ensure_athlete_access(
         .join(FamilyLink, FamilyLink.parent_person_id == Person.id)
         .where(FamilyLink.athlete_id == athlete.id, Person.user_id == c.id)
     )
-    if parent:
+    age = _age(person)
+    if parent and "parent" in c.roles and age is not None and 0 <= age < 18:
         return
     raise HTTPException(403, "No access")
 
@@ -113,6 +122,7 @@ def athlete_profile(
 
     return {
         "id": athlete.id,
+        "athlete_id": athlete.id,
         "name": " ".join(
             part for part in (person.last_name, person.first_name, person.middle_name) if part
         ),
@@ -138,6 +148,8 @@ def my_children(
     c: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    if "parent" not in c.roles:
+        raise HTTPException(403, "No access")
     parent = db.scalar(select(Person).where(Person.user_id == c.id))
     if not parent:
         return []
@@ -150,16 +162,15 @@ def my_children(
         person = db.get(Person, athlete.person_id) if athlete else None
         if not athlete or not person:
             continue
+        age = _age(person)
+        if age is None or not 0 <= age < 18:
+            continue
         membership = _active_membership(db, athlete.id)
         group = db.get(Group, membership.group_id) if membership else None
         hall = db.get(Hall, group.hall_id) if group else None
         attendance_rows = db.scalars(select(Attendance).where(Attendance.athlete_id == athlete.id)).all()
         present = sum(1 for row in attendance_rows if row.status == "present")
         total = len(attendance_rows)
-        age = None
-        if person.birth_date:
-            today = date.today()
-            age = today.year - person.birth_date.year - ((today.month, today.day) < (person.birth_date.month, person.birth_date.day))
         out.append(
             {
                 "athlete_id": athlete.id,
@@ -192,7 +203,7 @@ def my_athlete(
     athlete = db.scalar(select(Athlete).where(Athlete.person_id == person.id))
     if not athlete:
         raise HTTPException(404, "Athlete profile not found")
-    return {"athlete_id": athlete.id}
+    return athlete_profile(athlete.id, c, db)
 
 
 @router.get("/athlete/{athlete_id}/attendance")
