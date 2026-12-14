@@ -55,10 +55,10 @@ def send_group(
                 user_id=uid,
                 type="coach_message",
                 title="Сообщение тренера",
-                body=text,
+                body=text[:1000],
             )
         )
-        pushed += push_to_user(db, uid, "Сообщение тренера", text)
+        pushed += push_to_user(db, uid, "Сообщение тренера", "Откройте приложение, чтобы прочитать сообщение.")
 
     db.add(
         AuditLog(
