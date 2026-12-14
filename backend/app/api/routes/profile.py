@@ -46,7 +46,7 @@ def _trainer_info(db: Session, group: Group | None) -> dict | None:
     name = " ".join(
         part for part in (trainer.last_name, trainer.first_name, trainer.middle_name) if part
     )
-    return {"user_id": group.trainer_user_id, "name": name, "phone": trainer.phone}
+    return {"name": name, "phone": trainer.phone}
 
 
 def _ensure_athlete_access(
@@ -97,7 +97,7 @@ def athlete_profile(
             select(TrainingSchedule).where(
                 TrainingSchedule.group_id == group.id,
                 TrainingSchedule.active.is_(True),
-            )
+            ).order_by(TrainingSchedule.weekday, TrainingSchedule.start_time)
         ).all()
         schedule = [
             {
@@ -116,11 +116,18 @@ def athlete_profile(
             "event_date": str(row.event_date) if row.event_date else None,
         }
         for row in db.scalars(
-            select(Achievement).where(Achievement.athlete_id == athlete.id)
+            select(Achievement).where(Achievement.athlete_id == athlete.id).order_by(Achievement.event_date.desc().nulls_last())
         ).all()
     ]
 
+    age = _age(person)
+    age = age if age is not None and age >= 0 else None
+    category = "unknown" if age is None else "junior" if age < 12 else "teen" if age < 18 else "adult"
     return {
+        "age": age,
+        "age_category": category,
+        "adult": age is not None and age >= 18,
+        "status": athlete.status,
         "id": athlete.id,
         "athlete_id": athlete.id,
         "name": " ".join(
@@ -131,6 +138,7 @@ def athlete_profile(
         "gender": person.gender,
         "rating_points": athlete.rating_points,
         "group": group.name if group else None,
+        "group_name": group.name if group else None,
         "group_id": group.id if group else None,
         "hall": (
             {"id": hall.id, "name": hall.name, "address": hall.address, "phone": hall.phone}
