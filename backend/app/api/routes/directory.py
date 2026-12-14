@@ -4,6 +4,8 @@ from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.models import Hall, Group, JoinCode, Person, TrainingSchedule, User
 
+from app.services.security import CurrentUser, require_roles
+
 router = APIRouter(prefix="/directory", tags=["directory"])
 
 @router.get("/halls")
@@ -12,7 +14,7 @@ def halls(db: Session = Depends(get_db)):
     return [{"id": h.id, "name": h.name, "address": h.address, "phone": h.phone} for h in rows]
 
 @router.get("/trainers")
-def trainers(db: Session = Depends(get_db)):
+def trainers(db: Session = Depends(get_db), c: CurrentUser = Depends(require_roles("admin"))):
     groups = db.scalars(select(Group).order_by(Group.name)).all()
     by_user = {}
     for g in groups:
@@ -24,13 +26,13 @@ def trainers(db: Session = Depends(get_db)):
         out.append({
             "user_id": user_id,
             "name": f"{p.last_name} {p.first_name}" if p else "Тренер",
-            "phone": (p.phone if p and p.phone else (u.phone if u else None)),
+            "phone": (p.phone if p else None),
             "groups": [{"id": g.id, "name": g.name, "hall_id": g.hall_id} for g in trainer_groups],
         })
     return out
 
 @router.get("/groups")
-def groups(db: Session = Depends(get_db)):
+def groups(db: Session = Depends(get_db), c: CurrentUser = Depends(require_roles("admin"))):
     rows = db.scalars(select(Group).order_by(Group.name)).all()
     out=[]
     for g in rows:
